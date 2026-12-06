@@ -1,266 +1,417 @@
-#!/usr/bin/env python3
-"""
-Bulk-delete (optionally overwrite-then-delete) your own Reddit COMMENTS.
-
-This is a SEPARATE tool from the chat redactor. Comments live on Reddit's OAuth
-Data API (oauth.reddit.com), not on Matrix. Different host, different token,
-different IDs (t1_xxxx fullnames).
-
-AUTH (no app registration needed):
-  Reddit's own web client authenticates its calls to oauth.reddit.com with a
-  bearer token. Capture it the same way you got the Matrix token:
-    1. Log into reddit.com in a desktop browser.
-    2. Open devtools -> Network, tick "Preserve log".
-    3. Filter for `oauth.reddit.com` (browse a bit to generate traffic).
-    4. Open any such request -> Request Headers -> copy the
-       `Authorization: Bearer ...` value. That's REDDIT_TOKEN.
-  These tokens are short-lived (~1 hour). On 401, re-capture and rerun.
-
-  If you instead have a registered script app (client_id/secret) from before
-  Reddit tightened access, PRAW is the more durable route -- ask and I'll give
-  you that variant. This script uses the captured-token approach to avoid the
-  app-registration question entirely.
-
-THE ~1000 CAP:
-  Reddit's listing API only pages back through ~1000 of your recent comments.
-  To delete everything on an older account, request your data export at
-  reddit.com/settings/data-request, then pass its comments.csv via --ids-file.
-  The script will delete every ID in that file (and skip the listing crawl).
-
-Usage:
-    export REDDIT_TOKEN="...bearer..."
-    # username is auto-detected via /api/v1/me, or set it:
-    export REDDIT_USERNAME="your_username"
-
-    python delete_reddit_comments.py                      # DRY RUN (lists/counts)
-    python delete_reddit_comments.py --execute            # delete
-    python delete_reddit_comments.py --execute --overwrite
-    python delete_reddit_comments.py --execute --ids-file comments.csv
-
-Options:
-    --execute          Actually delete (default: dry run).
-    --overwrite        Edit each comment to a placeholder before deleting.
-    --placeholder STR  Text used by --overwrite (default: ".").
-    --ids-file PATH    Read t1_ IDs (or a Reddit data-export comments.csv) and
-                       delete those instead of crawling the listing.
-    --delay 1.0        Seconds between write actions.
-    --limit 100        Listing page size (max 100).
-"""
+﻿#!/usr/bin/env python3
+"""Delete explicitly approved comments through the Reddit OAuth Data API."""
 
 import argparse
-import asyncio
-import csv
+import contextlib
+import hashlib
 import json
+import math
 import os
 import re
+import sqlite3
 import sys
 import time
-from getpass import getpass
+from collections import Counter
+from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
+from http.client import HTTPException
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-try:
-    import aiohttp
-except ImportError:
-    sys.exit("aiohttp is not installed. Run: uv pip install aiohttp  (or pip install aiohttp)")
-
-OAUTH = "https://oauth.reddit.com"
-LOG_PATH = "comment_deletion_log.jsonl"
-# Reddit blocks generic/default User-Agents; send a descriptive one.
-USER_AGENT = "python:bulk-comment-cleaner:v1.0 (personal use)"
-ID_RE = re.compile(r"(t1_[a-z0-9]+)", re.IGNORECASE)
-
-
-def log(record: dict) -> None:
-    with open(LOG_PATH, "a") as f:
-        f.write(json.dumps(record) + "\n")
-
-
-def get_credentials():
-    token = os.environ.get("REDDIT_TOKEN") or getpass("Reddit bearer token (hidden): ").strip()
-    if not token:
-        sys.exit("REDDIT_TOKEN is required.")
-    username = os.environ.get("REDDIT_USERNAME", "").strip()
-    return token, username
+ORIGIN = "https://oauth.reddit.com"
+COMMENT_ID = re.compile(r"t1_[a-z0-9]{1,32}", re.ASCII)
+SUBMISSION_ID = re.compile(r"t3_[a-z0-9]{1,32}", re.ASCII)
+LABEL = re.compile(r"[A-Za-z0-9_-]{1,32}", re.ASCII)
+SHA256 = re.compile(r"[a-f0-9]{64}", re.ASCII)
+STAGE_LIMITS = {"C": 5, "D": 50, "E": 200}
+MARKERS = {"[deleted]", "[removed]", "[unavailable]", "[removed by reddit]", "[redacted]"}
 
 
-def headers(token):
-    return {"Authorization": f"Bearer {token}", "User-Agent": USER_AGENT}
+class Stop(RuntimeError):
+    """A safe reason code without remote response content or credentials."""
 
 
-async def api_get(session, url, params=None):
-    async with session.get(url, params=params) as r:
-        txt = await r.text()
+@dataclass(frozen=True)
+class Manifest:
+    ids: tuple[str, ...]
+    sha256: str
+
+    @classmethod
+    def read(cls, path):
+        data = path.read_bytes()
         try:
-            data = json.loads(txt)
-        except Exception:
-            data = {"_raw": txt}
-        return r.status, data, r.headers
+            ids = tuple(data.decode("ascii").replace("\r\n", "\n").removesuffix("\n").split("\n"))
+        except UnicodeDecodeError:
+            raise Stop("manifest_not_ascii") from None
+        if not ids or any(not COMMENT_ID.fullmatch(i) for i in ids):
+            raise Stop("manifest_requires_one_typed_comment_id_per_line")
+        if len(ids) != len(set(ids)):
+            raise Stop("manifest_has_duplicate_ids")
+        return cls(ids, hashlib.sha256(data).hexdigest())
 
 
-async def api_post(session, url, data):
-    async with session.post(url, data=data) as r:
-        txt = await r.text()
-        try:
-            body = json.loads(txt)
-        except Exception:
-            body = {"_raw": txt}
-        return r.status, body, r.headers
+@dataclass(frozen=True)
+class Scope:
+    account: str
+    subreddit: str
+    stage: str
+    manifest: Manifest
+
+    def validate(self, eligible, approved_hash=None):
+        if not LABEL.fullmatch(self.account) or not LABEL.fullmatch(self.subreddit):
+            raise Stop("invalid_expected_account_or_subreddit")
+        if self.stage not in {*STAGE_LIMITS, "F"}:
+            raise Stop("invalid_stage")
+        limit = STAGE_LIMITS.get(self.stage)
+        if limit is not None and len(self.manifest.ids) != limit:
+            raise Stop("stage_count_mismatch")
+        if not set(self.manifest.ids) <= set(eligible.ids):
+            raise Stop("manifest_outside_eligible_scope")
+        if approved_hash is not None and (
+            not SHA256.fullmatch(approved_hash) or approved_hash != self.manifest.sha256
+        ):
+            raise Stop("approved_digest_mismatch")
+
+    @property
+    def key(self):
+        fields = [self.account.casefold(), self.subreddit.casefold(), self.stage, self.manifest.sha256]
+        return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
 
-async def respect_ratelimit(resp_headers):
-    """If we're near the limit, sleep until the window resets."""
-    try:
-        remaining = float(resp_headers.get("X-Ratelimit-Remaining", "1"))
-        reset = float(resp_headers.get("X-Ratelimit-Reset", "0"))
-    except ValueError:
-        return
-    if remaining <= 1 and reset > 0:
-        print(f"    near rate limit, sleeping {reset:.0f}s for reset ...")
-        await asyncio.sleep(reset)
+@dataclass(frozen=True)
+class Response:
+    status: int
+    data: object
+    headers: dict
 
 
-async def whoami(session):
-    status, data, _ = await api_get(session, f"{OAUTH}/api/v1/me")
-    if status != 200:
+class NoRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
-    return data.get("name")
 
 
-async def crawl_comment_ids(session, username, page_limit):
-    """Page through /user/{name}/comments, yielding (fullname, body)."""
-    out = []
-    after = None
-    while True:
-        params = {"limit": str(page_limit), "raw_json": "1"}
-        if after:
-            params["after"] = after
-        status, data, h = await api_get(
-            session, f"{OAUTH}/user/{username}/comments", params
-        )
-        if status != 200:
-            print(f"  ! listing error: {status} {data.get('message', data.get('_raw',''))}")
-            break
-        children = data.get("data", {}).get("children", [])
-        for c in children:
-            d = c.get("data", {})
-            if d.get("name"):
-                out.append((d["name"], d.get("body", "")))
-        after = data.get("data", {}).get("after")
-        await respect_ratelimit(h)
-        if not after or not children:
-            break
-    return out
+class OAuthTransport:
+    """Send only the supported request shapes to the documented OAuth origin."""
+
+    def __init__(self, token, agent):
+        if not token or not re.fullmatch(r"[!-~]+", token):
+            raise Stop("approved_access_token_required")
+        if not agent or not re.fullmatch(r"[ -~]+", agent):
+            raise Stop("descriptive_user_agent_required")
+        self.headers = {"Authorization": f"Bearer {token}", "User-Agent": agent, "Accept": "application/json"}
+        self.opener = build_opener(NoRedirects())
+
+    def __call__(self, method, path, fields=None):
+        params = urlencode(fields or {})
+        url = ORIGIN + path
+        data = None
+        if method == "GET" and params:
+            url += "?" + params
+        if method == "POST":
+            data = params.encode("ascii")
+        req = Request(url, data=data, headers=self.headers, method=method)
+        try:
+            with self.opener.open(req, timeout=15) as reply:
+                raw = reply.read(1_000_001)
+                if len(raw) > 1_000_000:
+                    raise Stop("response_too_large")
+                try:
+                    payload = json.loads(raw)
+                except (ValueError, UnicodeError):
+                    payload = None
+                return Response(reply.status, payload, dict(reply.headers.items()))
+        except HTTPError as error:
+            with error:
+                return Response(error.code, None, dict(error.headers.items()))
+        except (URLError, OSError, HTTPException) as error:
+            raise TransportFailure() from error
 
 
-def load_ids_file(path):
-    """Accept a plain list of t1_ IDs or a Reddit data-export comments.csv."""
-    ids = []
-    with open(path, newline="", encoding="utf-8") as f:
-        sample = f.read()
-    # Find every t1_ fullname; also accept bare base36 ids in an 'id' CSV column.
-    found = ID_RE.findall(sample)
-    if found:
-        ids = list(dict.fromkeys(found))  # de-dupe, preserve order
-    else:
-        # Try CSV with an 'id' column (export format), prefixing t1_.
-        for row in csv.DictReader(sample.splitlines()):
-            rid = (row.get("id") or "").strip()
-            if rid:
-                ids.append(rid if rid.startswith("t1_") else f"t1_{rid}")
-    return [(i, None) for i in ids]
+class TransportFailure(Exception):
+    pass
 
 
-async def edit_comment(session, fullname, text):
-    return await api_post(session, f"{OAUTH}/api/editusertext",
-                          {"api_type": "json", "thing_id": fullname, "text": text})
+def retry_after(value, now):
+    if not value:
+        return 0.0
+    try:
+        try:
+            wait = float(value)
+        except ValueError:
+            wait = parsedate_to_datetime(value).timestamp() - now
+    except (ValueError, OverflowError, TypeError):
+        raise Stop("invalid_retry_after") from None
+    if not math.isfinite(wait):
+        raise Stop("invalid_retry_after")
+    return max(0.0, wait)
 
 
-async def delete_comment(session, fullname):
-    return await api_post(session, f"{OAUTH}/api/del", {"id": fullname})
+class Reddit:
+    def __init__(self, transport, *, wait=time.sleep, now=time.time, progress=print):
+        self.transport = transport
+        self.wait = wait
+        self.now = now
+        self.progress = progress
+        self.delay = 0.0
+        self.telemetry = Counter()
 
-
-async def process(session, items, args):
-    ok, fail = 0, 0
-    for fullname, body in items:
-        # Optional overwrite first (best-effort; failure doesn't block delete).
-        if args.overwrite:
-            es, eb, eh = await edit_comment(session, fullname, args.placeholder)
-            await respect_ratelimit(eh)
-            if es != 200:
-                print(f"    ~ overwrite failed for {fullname}: {es}")
-            await asyncio.sleep(args.delay)
-
-        while True:
-            ds, db, dh = await delete_comment(session, fullname)
-            if ds == 200:
-                ok += 1
-                log({"ts": time.time(), "id": fullname, "result": "deleted",
-                     "overwritten": bool(args.overwrite)})
-                break
-            if ds == 429:
-                retry = float(dh.get("Retry-After", "5"))
-                print(f"    rate limited, sleeping {retry:.0f}s ...")
-                await asyncio.sleep(retry)
+    def request(self, method, path, fields=None):
+        for attempt in range(1, 4):
+            if self.delay > 120:
+                raise Stop("platform_wait_exceeds_run_limit")
+            if self.delay:
+                if self.delay > 1:
+                    self.progress(f"Platform/backoff wait {self.delay:.1f}s")
+                    self.telemetry["backoff_seconds"] += self.delay
+                self.wait(self.delay)
+            self.delay = 1.0
+            try:
+                self.telemetry[f"{method.lower()}_attempts"] += 1
+                response = self.transport(method, path, fields)
+            except TransportFailure:
+                self.telemetry["transport_failures"] += 1
+                if method == "POST":
+                    raise Stop("write_outcome_uncertain")
+                if attempt == 3:
+                    raise Stop("read_transport_retries_exhausted")
+                self.delay = max(self.delay, 2 ** attempt)
                 continue
-            fail += 1
-            msg = db.get("message", db.get("_raw", ds))
-            print(f"    ! delete failed for {fullname}: {msg}")
-            log({"ts": time.time(), "id": fullname, "result": "error", "message": str(msg)})
-            break
-        await respect_ratelimit(dh)
-        await asyncio.sleep(args.delay)
-    return ok, fail
+            headers = {key.casefold(): value for key, value in response.headers.items()}
+            self.telemetry[f"http_{response.status}"] += 1
+            if response.status in {401, 403}:
+                raise Stop("authentication_or_permission_denied")
+            self.delay = max(self.delay, retry_after(headers.get("retry-after"), self.now()))
+            try:
+                if float(headers.get("x-ratelimit-remaining", "2")) <= 1:
+                    self.delay = max(self.delay, retry_after(headers.get("x-ratelimit-reset"), self.now()))
+            except ValueError:
+                raise Stop("invalid_rate_limit_header") from None
+            retry = response.status == 429 or (method == "GET" and 500 <= response.status <= 599)
+            if retry:
+                if attempt == 3:
+                    raise Stop("platform_retries_exhausted")
+                self.delay = max(self.delay, 2 ** attempt)
+                continue
+            if response.status != 200:
+                raise Stop(f"unexpected_{method.lower()}_http_{response.status}")
+            return response.data
+        raise Stop("platform_retries_exhausted")
+
+    def authenticate(self, scope):
+        data = self.request("GET", "/api/v1/me")
+        name = data.get("name") if isinstance(data, dict) else None
+        if not isinstance(name, str) or name.casefold() != scope.account.casefold():
+            raise Stop("authenticated_account_mismatch_or_unverified")
+
+    def lookup(self, key):
+        data = self.request("GET", "/api/info", {"id": key, "raw_json": "1"})
+        if not isinstance(data, dict) or data.get("kind") != "Listing" or not isinstance(data.get("data"), dict):
+            raise Stop("lookup_response_invalid")
+        children = data["data"].get("children")
+        if children == []:
+            raise Stop("lookup_missing_inconclusive")
+        if not isinstance(children, list) or len(children) != 1 or not isinstance(children[0], dict):
+            raise Stop("lookup_response_invalid")
+        item = children[0].get("data")
+        if children[0].get("kind") != "t1" or not isinstance(item, dict) or item.get("name") != key:
+            raise Stop("lookup_id_or_type_mismatch")
+        return item
+
+    def validate_owned(self, scope, key):
+        item = self.lookup(key)
+        author, sub, thread, body = (item.get(k) for k in ("author", "subreddit", "link_id", "body"))
+        if not isinstance(author, str) or author.casefold() != scope.account.casefold():
+            raise Stop("comment_author_mismatch_or_unavailable")
+        if not isinstance(sub, str) or sub.casefold() != scope.subreddit.casefold():
+            raise Stop("comment_subreddit_mismatch")
+        if not isinstance(thread, str) or not SUBMISSION_ID.fullmatch(thread):
+            raise Stop("comment_thread_unverified")
+        if not isinstance(body, str) or not body.strip() or body.strip().casefold() in MARKERS:
+            raise Stop("comment_source_unavailable")
+        return thread
+
+    def delete(self, key):
+        data = self.request("POST", "/api/del", {"id": key})
+        if data != {} and data != {"json": {"errors": []}}:
+            # A 200 may contain a structured rejection or an unexpected payload.
+            raise Stop("write_acknowledgement_unverified")
+
+    def verify(self, scope, key, thread):
+        # A second API operation supplies evidence independently of the write acknowledgement.
+        # An empty listing or a single marker is ambiguous and cannot close the checkpoint.
+        item = self.lookup(key)
+        sub = item.get("subreddit")
+        if (item.get("link_id") != thread or not isinstance(sub, str)
+                or sub.casefold() != scope.subreddit.casefold()):
+            raise Stop("verification_scope_mismatch")
+        if item.get("author") != "[deleted]" or item.get("body") != "[deleted]":
+            raise Stop("deletion_unverified")
 
 
-async def main():
-    p = argparse.ArgumentParser(description="Bulk-delete your Reddit comments.")
-    p.add_argument("--execute", action="store_true", help="Actually delete (default: dry run).")
-    p.add_argument("--overwrite", action="store_true", help="Overwrite text before deleting.")
-    p.add_argument("--placeholder", default=".", help="Overwrite text (default: '.').")
-    p.add_argument("--ids-file", dest="ids_file", help="t1_ IDs or export comments.csv.")
-    p.add_argument("--delay", type=float, default=1.0, help="Seconds between write actions.")
-    p.add_argument("--limit", type=int, default=100, help="Listing page size (max 100).")
-    args = p.parse_args()
+@contextlib.contextmanager
+def lock(path):
+    """Exclude another local process using the same checkpoint, including on Windows."""
+    with path.open("a+b") as handle:
+        if not path.stat().st_size:
+            handle.write(b"0")
+            handle.flush()
+        handle.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise Stop("checkpoint_already_in_use") from None
+        yield
 
-    token, username = get_credentials()
 
-    async with aiohttp.ClientSession(headers=headers(token)) as session:
-        who = await whoami(session)
-        if not who:
-            sys.exit("Token check failed (/api/v1/me). Re-capture a fresh bearer token.")
-        if username and username.lower() != who.lower():
-            print(f"  note: token belongs to u/{who}, not u/{username}. Using u/{who}.")
-        username = who
-        print(f"Authenticated as u/{username}")
+class Checkpoint:
+    def __init__(self, db, scope):
+        self.db = db
+        db.execute("PRAGMA synchronous = FULL")
+        db.execute("CREATE TABLE IF NOT EXISTS scope (singleton INTEGER PRIMARY KEY CHECK(singleton=1), digest TEXT NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS operations (id TEXT PRIMARY KEY, thread TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('intent','verified')))")
+        db.execute("INSERT OR IGNORE INTO scope VALUES (1, ?)", (scope.key,))
+        if db.execute("SELECT digest FROM scope").fetchone() != (scope.key,):
+            raise Stop("checkpoint_scope_mismatch")
+        if any(key not in scope.manifest.ids or not SUBMISSION_ID.fullmatch(thread)
+               for key, thread in db.execute("SELECT id,thread FROM operations")):
+            raise Stop("checkpoint_contains_out_of_scope_record")
+        db.commit()
 
-        if args.ids_file:
-            items = load_ids_file(args.ids_file)
-            print(f"Loaded {len(items)} comment IDs from {args.ids_file}")
-        else:
-            print("Crawling your comment history (listing API, ~1000 cap) ...")
-            items = await crawl_comment_ids(session, username, min(args.limit, 100))
-            print(f"Found {len(items)} comments via listing.")
-            if len(items) >= 1000:
-                print("  (hit the ~1000 listing cap -- use --ids-file with your data "
-                      "export to reach older comments.)")
+    def get(self, key):
+        return self.db.execute("SELECT thread,state FROM operations WHERE id=?", (key,)).fetchone()
 
-        if not items:
-            print("Nothing to do.")
-            return
+    def intent(self, key, thread):
+        with self.db:
+            self.db.execute("INSERT INTO operations VALUES (?, ?, 'intent')", (key, thread))
 
-        if not args.execute:
-            print(f"\nDRY RUN -- would {'overwrite+delete' if args.overwrite else 'delete'} "
-                  f"{len(items)} comments. Re-run with --execute.")
-            return
+    def verified(self, key):
+        with self.db:
+            if self.db.execute("UPDATE operations SET state='verified' WHERE id=? AND state='intent'", (key,)).rowcount != 1:
+                raise Stop("invalid_checkpoint_transition")
 
-        verb = "overwrite+delete" if args.overwrite else "delete"
-        confirm = input(f"\nType DELETE to {verb} {len(items)} comments: ").strip()
-        if confirm != "DELETE":
-            print("Aborted.")
-            return
+    def counts(self):
+        counts = dict(self.db.execute("SELECT state,COUNT(*) FROM operations GROUP BY state"))
+        return {"verified": counts.get("verified", 0), "pending_verification": counts.get("intent", 0)}
 
-        ok, fail = await process(session, items, args)
-        print(f"\nFinished: {ok} deleted, {fail} failed. Log: {LOG_PATH}")
+
+def run(scope, api, checkpoint=None, progress=print):
+    api.authenticate(scope)
+    ready = {}
+    for key in scope.manifest.ids:
+        state = checkpoint.get(key) if checkpoint else None
+        if state:
+            thread, status = state
+            if status == "intent":
+                api.verify(scope, key, thread)
+                checkpoint.verified(key)
+            elif status != "verified":
+                raise Stop("invalid_checkpoint_state")
+            continue
+        ready[key] = api.validate_owned(scope, key)
+    progress(f"Preflight verified ownership and scope for {len(ready)} current comments.")
+    if checkpoint is None:
+        return
+    for index, key in enumerate(scope.manifest.ids, start=1):
+        if key not in ready:
+            progress(f"{index}/{len(scope.manifest.ids)} already verified.")
+            continue
+        thread = ready[key]
+        checkpoint.intent(key, thread)
+        api.delete(key)
+        api.verify(scope, key, thread)
+        checkpoint.verified(key)
+        progress(f"{index}/{len(scope.manifest.ids)} independently verified via API.")
+
+
+def report(value, path=None):
+    encoded = json.dumps(value, sort_keys=True)
+    if path is not None:
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(encoded + "\n", encoding="utf-8")
+        temporary.replace(path)
+    print(encoded)
+
+
+def execute(scope, api, path):
+    if path.suffix != ".sqlite3":
+        raise Stop("checkpoint_requires_sqlite3_extension")
+    if not path.parent.is_dir():
+        raise Stop("checkpoint_directory_missing")
+    with lock(path.with_suffix(".sqlite3.lock")), contextlib.closing(sqlite3.connect(path)) as db:
+        checkpoint = Checkpoint(db, scope)
+        status, code = "completed", 0
+        try:
+            run(scope, api, checkpoint)
+        except Stop as error:
+            status, code = str(error), 2
+        except KeyboardInterrupt:
+            status, code = "interrupted", 130
+        except (OSError, sqlite3.Error):
+            status, code = "local_io_or_checkpoint_error", 2
+        finally:
+            report({"stage": scope.stage, "manifest_sha256": scope.manifest.sha256, "status": status,
+                    "planned": len(scope.manifest.ids), "requests": dict(api.telemetry), **checkpoint.counts()},
+                   path.with_suffix(".summary.json"))
+        return code
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ids-file", type=Path, required=True)
+    parser.add_argument("--eligible-file", type=Path)
+    parser.add_argument("--expected-account")
+    parser.add_argument("--subreddit")
+    parser.add_argument("--stage", choices=("C", "D", "E", "F"))
+    parser.add_argument("--user-agent")
+    parser.add_argument("--reddit-access-reference", help="Operator's reference for Reddit's approval covering this use.")
+    parser.add_argument("--approved-sha256")
+    parser.add_argument("--checkpoint", type=Path)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--preflight", action="store_true", help="Authorize identity and scope reads only.")
+    modes.add_argument("--execute", action="store_true", help="Execute exactly one explicitly approved stage.")
+    args = parser.parse_args(argv)
+    try:
+        manifest = Manifest.read(args.ids_file)
+        if not (args.preflight or args.execute):
+            report({"status": "offline_preview", "planned": len(manifest.ids), "manifest_sha256": manifest.sha256})
+            return 0
+        if not all((args.eligible_file, args.expected_account, args.subreddit, args.stage,
+                    args.user_agent, args.reddit_access_reference)):
+            raise Stop("live_mode_requires_scope_and_reddit_approval_reference")
+        if args.execute and not (args.approved_sha256 and args.checkpoint):
+            raise Stop("execution_requires_approved_digest_and_checkpoint")
+        scope = Scope(args.expected_account, args.subreddit, args.stage, manifest)
+        scope.validate(Manifest.read(args.eligible_file), args.approved_sha256)
+        paths = {args.ids_file.resolve(), args.eligible_file.resolve()}
+        if args.execute:
+            root = args.checkpoint.resolve()
+            if paths & {root, root.with_suffix(".sqlite3.lock"), root.with_suffix(".summary.json"), root.with_suffix(".summary.tmp")}:
+                raise Stop("checkpoint_and_input_paths_overlap")
+        transport = OAuthTransport(os.environ.get("REDDIT_APPROVED_OAUTH_TOKEN", ""), args.user_agent)
+        api = Reddit(transport)
+        if args.preflight:
+            run(scope, api)
+            report({"status": "preflight_passed", "planned": len(manifest.ids), "manifest_sha256": manifest.sha256,
+                    "requests": dict(api.telemetry)})
+            return 0
+        return execute(scope, api, root)
+    except Stop as error:
+        report({"status": str(error)})
+        return 2
+    except (OSError, sqlite3.Error):
+        report({"status": "local_io_or_checkpoint_error"})
+        return 2
+    except KeyboardInterrupt:
+        report({"status": "interrupted"})
+        return 130
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    sys.exit(main())

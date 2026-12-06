@@ -1,157 +1,37 @@
-# reddit-wipe
+﻿# reddit-wipe
 
-Bulk-delete **your own** Reddit chat messages and comments from the command line.
-Dry-run by default, deletes only what you authored, and logs every action.
+This fork adds a controlled executor for deleting your own Reddit comments through approved OAuth Data API access. The executor consumes a reviewed list of typed comment IDs. The export, classifier and review process are separate.
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-![Python](https://img.shields.io/badge/python-3.9%2B-blue.svg)
+## Offline validation
 
----
+Python 3.11 or newer is sufficient for the comment executor and tests. The default invocation parses an ID manifest and reports its count and SHA-256 without starting a network client.
 
-## Why two tools?
-
-Reddit chat and Reddit comments live on completely different backends, so each
-needs its own script and its own token:
-
-| Tool | What it deletes | Backend |
-|------|-----------------|---------|
-| `redact_reddit_chat.py` | Your messages in Reddit chat | Matrix (`matrix.redditspace.com`) |
-| `delete_reddit_comments.py` | Your comments | Reddit Data API (`oauth.reddit.com`) |
-
-Reddit chat runs on Matrix, where "delete" is called **redaction** — it strips a
-message's content. Comments use Reddit's OAuth Data API. The two tokens are
-**not** interchangeable.
-
-## Features
-
-- **Dry run by default** — every tool counts and previews before touching
-  anything. You opt into destruction with `--execute` and a typed confirmation.
-- **Only your own content** — enforced server-side by both Reddit and Matrix.
-- **Optional overwrite** — scrub comment text to a placeholder before deleting,
-  to defeat archive mirrors.
-- **Handles the ~1000-comment cap** — feed a Reddit data-export CSV to reach
-  everything on older accounts.
-- **Clear the chat list** — `--leave` / `--leave-all` drop emptied threads.
-- **Rate-limit aware** — honors `Retry-After` / `X-Ratelimit-*` and backs off.
-- **Audit log** — every action is appended to a `*_log.jsonl` file.
-
-> ⚠️ **Deletion is irreversible.** For chat, redaction removes the message for
-> *everyone* in the conversation, not just your view. Always run the dry run
-> first.
-
-## Requirements
-
-- Python 3.9+
-- [`aiohttp`](https://pypi.org/project/aiohttp/)
-
-```bash
-pip install aiohttp        # or: uv pip install aiohttp
+```text
+python -B delete_reddit_comments.py --ids-file tests/fixtures/synthetic.ids
+python -B -m unittest discover -s tests -v
 ```
 
-## Getting your tokens
+A manifest contains exactly one lowercase t1_ ID per line. Use a separate eligible manifest from the policy review. The program verifies the candidate is a subset. Keep both files, OAuth credentials, and execution state local.
 
-Both scripts authenticate with a token you copy out of your own logged-in
-browser session — no passwords, nothing stored remotely. Full step-by-step
-instructions (with screenshots of where to look in devtools) are in
-**[GETTING_TOKENS.md](GETTING_TOKENS.md)**.
+## Live access and one-stage execution
 
-Short version:
-- **Chat:** copy the `Authorization: Bearer` value from any
-  `matrix.redditspace.com` request, and get your user ID from `whoami`.
-- **Comments:** copy the bearer (`token_v2`) from any `gql.reddit.com` request.
+Read [authentication requirements](GETTING_TOKENS.md) before attempting either live mode. Only run live with Reddit approval that covers the use and an access token issued to the approved application through the authorized flow. `REDDIT_APPROVED_OAUTH_TOKEN` is supplied to the process at runtime. Use a descriptive User-Agent for the approved application. An operator-supplied approval reference documents the basis for a run and does not establish that Reddit granted access.
 
-Tokens are short-lived (~1 hour). On a `401` / `M_UNKNOWN_TOKEN`, re-capture and
-rerun.
+1. Review the exact manifest and record its SHA-256. Use the required stage size.
+2. Separately authorize a read-only preflight. Supply `--preflight`, `--ids-file`, `--eligible-file`, `--expected-account`, `--subreddit`, `--stage`, `--user-agent` and `--reddit-access-reference`. It checks the OAuth identity, type, owner, subreddit and parent submission for every target.
+3. For a separately approved write stage, replace `--preflight` with `--execute` and add `--approved-sha256` and `--checkpoint`. Use a new private SQLite file for a new stage. Stage C requires five IDs, D requires 50, E requires 200, and F is the explicitly approved remainder. The tool finishes or stops within that stage.
+4. Check the approved IDs against the checkpoint and verify the corresponding public permalinks separately. Review visibly preserved controls. Do this before requesting approval for a later stage.
 
----
+The executor sends direct deletion requests for comments. Editing, overwriting, post deletion, listing discovery, private messages and chat are outside the controlled executor's scope.
 
-## Usage — chat
+## Recovery and verification
 
-```bash
-export MATRIX_HOMESERVER="https://matrix.redditspace.com"
-export MATRIX_USER_ID="@t2_xxxxxxxx:reddit.com"
-export MATRIX_TOKEN="...your matrix token..."
+Each write starts with a durable SQLite intent tied to the manifest digest, stage, expected account and subreddit. An exclusive local lock prevents two processes sharing the checkpoint from executing concurrently. A subsequent lookup must return the exact comment and matching parent and subreddit with deletion markers for both author and body. The write response alone and an empty listing are insufficient. The verdict confirms an API observation. Verify loss of public visibility separately.
 
-python redact_reddit_chat.py                       # dry run: count your messages per room
-python redact_reddit_chat.py --execute             # redact everywhere
-python redact_reddit_chat.py --execute --room '!roomid:reddit.com'   # one room
-python redact_reddit_chat.py --execute --leave     # redact, then drop emptied threads
-python redact_reddit_chat.py --execute --leave-all # just leave every room (no redaction)
-```
+On interruption, use the same stage, input bytes and checkpoint. Verified IDs are skipped. A pending write is looked up and only advanced when the deletion markers are confirmed. A missing or ambiguous result stops the run without a blind resend. Preserve the original checkpoint and reconcile the exact comment manually. If a later separately approved manifest is needed for the remaining targets, exclude any unresolved ID and keep the original history. Avoid reusing a checkpoint across scopes.
 
-| Flag | Description |
-|------|-------------|
-| `--execute` | Actually redact (default: dry run). |
-| `--room ID` | Limit to a room ID (repeatable). |
-| `--leave` | Leave + forget each room **after** its messages are redacted. |
-| `--leave-all` | Leave + forget every joined room without redacting. Clears your chat list but does **not** delete message content. |
-| `--reason STR` | Redaction reason recorded on each event. |
-| `--delay SEC` | Seconds between redactions (default `0.5`). |
-| `--limit N` | History page size (default `100`). |
+The client serializes requests, honors Reddit's rate-limit headers and Retry-After, and stops after bounded attempts or if the indicated wait exceeds 120 seconds. It stops on authentication or scope errors, unexpected responses and verification failures. Network and server failures on a write leave an unresolved intent rather than triggering a retry. The local JSON summary reports planned, verified and pending counts with a stop reason.
 
-> **Order matters:** leaving a room usually forfeits your ability to redact in
-> it. If you want both, redact first — which is exactly what `--leave` does.
+## Upstream
 
-## Usage — comments
-
-```bash
-export REDDIT_TOKEN="...your token_v2 / bearer value..."
-# REDDIT_USERNAME is auto-detected via /api/v1/me; set it only to override.
-
-python delete_reddit_comments.py                       # dry run: count comments
-python delete_reddit_comments.py --execute             # delete
-python delete_reddit_comments.py --execute --overwrite # scrub text, then delete
-python delete_reddit_comments.py --execute --ids-file comments.csv  # everything, via export
-```
-
-| Flag | Description |
-|------|-------------|
-| `--execute` | Actually delete (default: dry run). |
-| `--overwrite` | Edit each comment to a placeholder before deleting. |
-| `--placeholder STR` | Text used by `--overwrite` (default: `.`). |
-| `--ids-file PATH` | Read `t1_` IDs or a Reddit data-export `comments.csv` and delete those instead of crawling the listing. |
-| `--delay SEC` | Seconds between write actions (default `1.0`). |
-| `--limit N` | Listing page size, max 100 (default `100`). |
-
-### Reaching every comment (the ~1000 cap)
-
-Reddit's listing API only pages back through roughly your **last 1000 comments**.
-For older accounts, request your data export at
-[reddit.com/settings/data-request](https://www.reddit.com/settings/data-request),
-then pass the resulting `comments.csv` via `--ids-file` to delete everything.
-
-## Logs
-
-Each run appends newline-delimited JSON to a log file
-(`redaction_log.jsonl`, `comment_deletion_log.jsonl`) recording every
-redaction/deletion and any errors. These are gitignored — they contain
-room/event/comment IDs.
-
-## Troubleshooting
-
-A few common ones (full list in [GETTING_TOKENS.md](GETTING_TOKENS.md)):
-
-- **No `oauth.reddit.com` requests in devtools** → use a `gql.reddit.com`
-  request; the bearer is the same.
-- **`'chunk' is a required property`** → you're on an old version; the current
-  chat script talks to the Matrix HTTP API directly to avoid this.
-- **Redacted chats still show in your list** → use `--leave` or `--leave-all`.
-- **`401` mid-run** → token expired; re-capture and rerun.
-
-## Disclaimer
-
-This project automates self-service deletion that Reddit already offers manually.
-It acts **only on content you authored** (enforced server-side) and relies on
-**undocumented internal endpoints** that Reddit may change or remove without
-notice. Use it on your own account, at your own risk. Provided as-is, with no
-warranty — see [LICENSE](LICENSE).
-
-## Contributing
-
-Issues and PRs welcome — especially if an endpoint shape changes and a capture
-step in `GETTING_TOKENS.md` no longer matches reality. Please never include real
-tokens, cookies, or exported data in issues or commits.
-
-## License
-
-[MIT](LICENSE) © 2026 Alig1493
+Based on [Alig1493/redact-reddit](https://github.com/Alig1493/redact-reddit), MIT licensed. See [LICENSE](LICENSE) and [the repository audit](SECURITY_AUDIT.md). The inherited Matrix chat script is legacy upstream code outside this fork's pilot support.

@@ -17,3 +17,17 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+
+# Local pilot inputs, approvals and checkpoint artifacts
+.local/
+*.zip
+*.sqlite*
+*.summary.json
+*.summary.tmp
+*.jsonl
+*.ids
+!tests/fixtures/synthetic.ids
+.env.*
+*.pem
+*.key
+.pilot-test-*/
